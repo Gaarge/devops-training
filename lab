@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$ROOT/lib/guard.sh"
+source "$ROOT/lib/catalog.sh"
+source "$ROOT/lib/dependencies.sh"
+source "$ROOT/lib/progress.sh"
+
+ACTIVE="$VM_ROOT/active"
+EXAM="$VM_ROOT/exam"
+USAGE='Использование: ./lab doctor|list|start ID|check ID|hint ID|reset ID|solution ID|interview ID|stop|status|progress|exam'
+
+require_id() {
+    select_lab "$1" || die "Неизвестное задание: $1"
+}
+
+doctor() {
+    local command image missing=0
+    require_vm
+    local_docker
+    for command in "${COMMANDS[@]}"; do
+        if ! command -v "$command" >/dev/null; then printf 'Отсутствует: %s\n' "$command"; missing=1; fi
+    done
+    for command in kind kubectl; do
+        if [[ ! -x $VM_ROOT/bin/$command ]]; then printf 'Отсутствует: %s\n' "$command"; missing=1; fi
+    done
+    for command in docker cron; do
+        if ! systemctl is-active --quiet "$command.service"; then
+            printf 'Сервис не активен: %s\n' "$command"
+            missing=1
+        fi
+    done
+    if docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+        for image in "${IMAGES[@]}"; do
+            if ! docker image inspect "$image" >/dev/null 2>&1; then
+                printf 'Образ отсутствует локально: %s\n' "$image"
+                missing=1
+            fi
+        done
+    else
+        printf 'Нет доступа к локальному Docker Engine или Compose. Запустите sudo ./lab doctor.\n'
+        missing=1
+    fi
+    df -h "$VM_ROOT" /var/lib/docker
+    if ((missing)); then return 2; fi
+    printf 'Среда готова.\n'
+}
+
+active_load() {
+    [[ -s $ACTIVE ]] || return 1
+    local active_id variant
+    read -r active_id variant MODE < "$ACTIVE"
+    require_id "$active_id"
+    set_variant "$variant" || die 'Повреждено состояние варианта.'
+    [[ $MODE == practice || $MODE == exam ]] || die 'Повреждено состояние режима.'
+}
+
+require_active() {
+    active_load || die 'Активного задания нет.'
+    [[ $ID == "$1" ]] || die "Активное задание: $ID."
+}
+
+render_task() {
+    sed \
+        -e "s|@WORK@|$WORK|g" -e "s|@PREFIX@|$PREFIX|g" \
+        -e "s|@PORT@|$PORT|g" -e "s|@AUX_PORT@|$AUX_PORT|g" \
+        -e "s|@THIRD_PORT@|$THIRD_PORT|g" \
+        -e "s|@OCTET@|$OCTET|g" -e "s|@TOKEN@|$TOKEN|g" \
+        -e "s|@VARIANT@|$VARIANT|g" \
+        -e "s|@OLD_RELEASE@|v$((1 + VARIANT * 2))|g" \
+        -e "s|@NEW_RELEASE@|v$((2 + VARIANT * 2))|g" "$1"
+}
+
+phase() {
+    bash "$SOURCE/$1.sh" "$VARIANT"
+}
+
+active_clear() {
+    if [[ -d $META ]]; then
+        phase cleanup
+        if path_has_mount "$WORK"; then
+            die "В учебном каталоге остались смонтированные файловые системы: $WORK"
+        fi
+        if [[ -f $META/started ]]; then record_duration; fi
+    fi
+    rm -rf --one-file-system -- "$WORK"
+    rm -f -- "$ACTIVE"
+}
+
+start_lab() {
+    local requested=$1 variant=$2 mode=$3 temp
+    [[ ! -e $ACTIVE ]] || die 'Сначала остановите активное задание командой ./lab stop.'
+    require_id "$requested"
+    set_variant "$variant" || die 'Неизвестный вариант.'
+    [[ ! -e $WORK && ! -L $WORK ]] || die "Учебный каталог уже существует: $WORK"
+    temp=$(mktemp "$VM_ROOT/.active.XXXXXX")
+    printf '%s %s %s\n' "$ID" "$VARIANT" "$mode" > "$temp"
+    chmod 0644 "$temp"
+    mv -T -- "$temp" "$ACTIVE"
+    install -d -m 0755 "$WORK"
+    install -d -m 0700 "$META"
+    if { phase setup && phase break; } > "$META/setup.log" 2>&1; then
+        date +%s > "$META/started"
+        read_progress "$ID"
+        ((RUNS += 1))
+        save_progress
+        render_task "$SOURCE/task.md"
+    else
+        die "Стенд не запустился. Журнал для преподавателя: $META/setup.log. Для очистки выполните sudo ./lab stop."
+    fi
+}
+
+list_labs() {
+    local row completion
+    for row in "${CATALOG[@]}"; do
+        require_id "${row%%|*}"
+        read_progress "$ID"
+        completion='не пройдено'
+        if ((PASSED)); then completion='пройдено'; fi
+        printf '%s  %s/3  %-28s  %s\n' "$ID" "$LEVEL" "$TITLE" "$completion"
+    done
+}
+
+show_progress() {
+    local row completed=0
+    printf 'ID   Пройдено  Время (мин:сек)  Подсказки  Проверки  Решения  Запуски\n'
+    for row in "${CATALOG[@]}"; do
+        require_id "${row%%|*}"
+        read_progress "$ID"
+        ((completed += PASSED)) || true
+        printf '%s  %8s  %11d:%02d  %9d  %8d  %7d  %7d\n' \
+            "$ID" "$PASSED" "$((SECONDS_SPENT / 60))" "$((SECONDS_SPENT % 60))" \
+            "$HINTS" "$ATTEMPTS" "$SOLUTIONS" "$RUNS"
+    done
+    printf 'Пройдено: %d из %d.\n' "$completed" "${#CATALOG[@]}"
+}
+
+show_status() {
+    if ! active_load; then printf 'Активного задания нет.\n'; return; fi
+    printf '%s — %s\nРежим: %s. Вариант: %s.\nКаталог: %s\n' \
+        "$ID" "$TITLE" "$MODE" "$VARIANT" "$WORK"
+    if [[ -f $META/started ]]; then
+        printf 'Стенд запущен. Для проверки используйте sudo ./lab check %s.\n' "$ID"
+    elif ((EUID == 0)); then
+        printf 'Подготовка не завершена. Для очистки используйте sudo ./lab stop.\n'
+    else
+        printf 'Для состояния подготовки используйте sudo ./lab status.\n'
+    fi
+}
+
+show_hint() {
+    local hint=0
+    [[ $MODE != exam ]] || die 'В экзамене подсказки отключены.'
+    [[ -f $META/started ]] || die 'Стенд не запущен.'
+    if [[ -s $META/hint ]]; then hint=$(<"$META/hint"); fi
+    ((hint < 3)) || die 'Показаны все три подсказки.'
+    ((hint += 1))
+    printf '%s\n' "$hint" > "$META/hint"
+    read_progress "$ID"
+    ((HINTS += 1))
+    save_progress
+    sed -n "${hint}p" "$SOURCE/hints.md"
+}
+
+exam_next() {
+    local next queue
+    mapfile -t queue < "$EXAM"
+    next=${queue[1]:-}
+    active_clear
+    if [[ -z $next ]]; then
+        rm -f -- "$EXAM"
+        printf 'Экзамен завершён. Пройдены все три задания.\n'
+        return
+    fi
+    printf '%s\n' "${queue[@]:1}" > "$EXAM.next"
+    mv -T -- "$EXAM.next" "$EXAM"
+    start_lab "$next" "$((1 + RANDOM % 2))" exam
+}
+
+exam_begin() {
+    local row completed=() queue
+    [[ ! -e $ACTIVE && ! -e $EXAM ]] || die 'Сначала остановите текущий стенд командой ./lab stop.'
+    for row in "${CATALOG[@]}"; do
+        require_id "${row%%|*}"
+        read_progress "$ID"
+        if ((PASSED)); then completed+=("$ID"); fi
+    done
+    ((${#completed[@]} >= 3)) || die 'Для экзамена нужно решить минимум три задания.'
+    printf '%s\n' "${completed[@]}" | shuf -n 3 > "$EXAM.next"
+    mv -T -- "$EXAM.next" "$EXAM"
+    mapfile -t queue < "$EXAM"
+    start_lab "${queue[0]}" "$((1 + RANDOM % 2))" exam
+}
+
+check_lab() {
+    local result
+    [[ -f $META/started ]] || die 'Стенд не запущен.'
+    read_progress "$ID"
+    ((ATTEMPTS += 1))
+    save_progress
+    if phase check > "$META/check.log" 2>&1; then
+        PASSED=1
+        save_progress
+        record_duration
+        printf '%s пройдено. Объясните причину сбоя и проверьте себя командой ./lab interview %s.\n' "$ID" "$ID"
+        if [[ $MODE == exam ]]; then exam_next; fi
+    else
+        result=$?
+        if ((result != 1)); then die "Ошибка проверки. Журнал для преподавателя: $META/check.log"; fi
+        printf 'Критерии пока не выполнены. Сверьте результат с условиями задания.\n' >&2
+        return 1
+    fi
+}
+
+command=${1:-help}
+case $command in
+    start|check|hint|reset|solution|interview)
+        [[ $# == 2 ]] || die "$USAGE"
+        require_id "$2"
+        ;;
+    doctor|list|stop|status|progress|exam)
+        [[ $# == 1 ]] || die "$USAGE"
+        ;;
+    help|-h|--help) printf '%s\n' "$USAGE"; exit ;;
+    *) die "$USAGE" ;;
+esac
+case $command in
+    list) list_labs; exit ;;
+    progress) show_progress; exit ;;
+    interview) cat "$SOURCE/interview.md"; exit ;;
+    status) show_status; exit ;;
+    doctor) doctor; exit ;;
+esac
+
+require_vm
+require_root
+acquire_lock
+case $command in
+    start)
+        [[ ! -e $EXAM ]] || die 'Экзамен активен. Для отмены используйте ./lab stop.'
+        start_lab "$2" 0 practice
+        ;;
+    stop)
+        if active_load; then active_clear; fi
+        rm -f -- "$EXAM" "$EXAM.next"
+        printf 'Активный стенд остановлен.\n'
+        ;;
+    exam) exam_begin ;;
+    solution)
+        [[ ! -e $EXAM ]] || die 'В экзамене решения отключены.'
+        if ! active_load || [[ $ID != "$2" ]]; then
+            require_id "$2"
+            set_variant 0
+        fi
+        confirm 'Показать эталонное решение?' SOLUTION || die 'Решение скрыто.'
+        read_progress "$ID"
+        ((SOLUTIONS += 1))
+        save_progress
+        render_task "$ROOT/instructor/$ID/solution.md"
+        ;;
+    *)
+        require_active "$2"
+        case $command in
+            check) check_lab ;;
+            hint) show_hint ;;
+            reset)
+                confirm 'Изменения в стенде будут удалены.' RESET || die 'Сброс отменён.'
+                active_clear
+                start_lab "$2" "$VARIANT" "$MODE"
+                ;;
+        esac
+        ;;
+esac
